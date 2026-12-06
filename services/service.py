@@ -70,6 +70,7 @@ class TemperatureService:
         self._cleared = False
         self._last_button_action = time.time()
         self._last_save_date = datetime.now()
+        self._last_save_attempt = time.monotonic()
 
         # Alert state
         self._has_alert = False
@@ -164,9 +165,8 @@ class TemperatureService:
         debug_print(f"{self._fan1_name} max reference: {fpm1}", Verbose.INFO)
         debug_print(f"{self._fan2_name} max reference: {fpm2}", Verbose.INFO)
 
-        if self._db.begin_transaction():
+        with self._db.transaction():
             self._db.write_max_references(fpm1, fpm2)
-            self._db.try_commit_transaction()
 
         self._mqtt.publish("maxrefs", json.dumps({'fan1': fpm1, 'fan2': fpm2}))
 
@@ -182,14 +182,21 @@ class TemperatureService:
             return
 
         if msg.topic == "modechanging":
-            new_mode = data['Auto']
-            debug_print(f"Mode change requested: {FAN_MODES[new_mode]}", Verbose.INFO)
-            if self._db.begin_transaction():
-                self._db.write_global_settings(data)
-                self._db.try_commit_transaction()
-            self._force_fp1 = int(data['Fan1Pwr'])
-            self._force_fp2 = int(data['Fan2Pwr'])
-            self._auto = data['Auto']
+            try:
+                new_mode = data['Auto']
+                fan1_power = int(data['Fan1Pwr'])
+                fan2_power = int(data['Fan2Pwr'])
+                if not isinstance(new_mode, bool):
+                    raise ValueError("Auto must be a boolean")
+                debug_print(f"Mode change requested: {FAN_MODES[new_mode]}", Verbose.INFO)
+                with self._db.transaction():
+                    self._db.write_global_settings(data)
+            except Exception as ex:
+                debug_print(f"Unable to apply mode change: {ex}", Verbose.ERROR)
+                return
+            self._force_fp1 = fan1_power
+            self._force_fp2 = fan2_power
+            self._auto = new_mode
             debug_print(
                 f"Applied mode change: auto={self._auto}, {self._fan1_name}={self._force_fp1}, {self._fan2_name}={self._force_fp2}",
                 Verbose.INFO,
@@ -298,8 +305,9 @@ class TemperatureService:
         if self._write_task_running:
             return
         self._write_task_running = True
+        self._last_save_attempt = time.monotonic()
         try:
-            if self._db.begin_transaction():
+            with self._db.transaction():
                 self._db.write_record("Fan1 PWR", self._fp1)
                 self._db.write_record("Fan2 PWR", self._fp2)
                 self._db.write_record("Fan1 RPM", self._rpm1)
@@ -309,10 +317,8 @@ class TemperatureService:
                 self._db.write_record("Current", self._sys_cur)
                 self._db.write_record("System Temp.", self._sys_sens['temp'])
                 self._db.write_record("Humidity", self._sys_sens['humidity'])
-                self._db.try_commit_transaction()
-                self._last_save_date = datetime.now()
-                debug_print("Telemetry snapshot written to database.", Verbose.DEBUG)
-                time.sleep(0.5)
+            self._last_save_date = datetime.now()
+            debug_print("Telemetry snapshot written to database.", Verbose.DEBUG)
         except Exception as ex:
             debug_print(f"Unhandled error during database write: {ex}", Verbose.ERROR)
         finally:
@@ -531,10 +537,13 @@ class TemperatureService:
             self._show_screen = True
             self._mode = -1
         else:
-            self._beep_enabled = not self._beep_enabled
-            if self._db.begin_transaction():
-                self._db.write_beep_preference(self._beep_enabled)
-                self._db.try_commit_transaction()
+            try:
+                enabled = not self._beep_enabled
+                with self._db.transaction():
+                    self._db.write_beep_preference(enabled)
+                self._beep_enabled = enabled
+            except Exception as ex:
+                debug_print(f"Unable to save beep preference: {ex}", Verbose.ERROR)
         debug_print(f"Beep: {self._beep_enabled}", Verbose.DEBUG)
 
     # --- Button callback ---
@@ -602,8 +611,10 @@ class TemperatureService:
             self._hardware_monitor_process = Thread(target=self.hardware_monitor_task, name="MonitorTask")
             self._hardware_monitor_process.start()
 
-        elapsed = (datetime.now() - self._last_save_date).seconds
-        if elapsed > self._delay and not self._write_task_running:
+        elapsed = time.monotonic() - self._last_save_attempt
+        if (elapsed >= self._delay and not self._write_task_running and
+                (self._write_task_process is None or not self._write_task_process.is_alive())):
+            self._last_save_attempt = time.monotonic()
             self._write_task_process = Thread(target=self.write_data_task, name="WriteTask")
             self._write_task_process.start()
 

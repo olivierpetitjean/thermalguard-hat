@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.1] - 2026-12-06
+
+### Fixed
+
+- Roll back failed sensor database transactions so a temporary SQLite lock or an invalid measurement cannot permanently stop history recording.
+- Serialize complete transactions across telemetry, MQTT and button callbacks sharing the sensor database connection.
+- Propagate commit failures and update the last successful save time only after the transaction commits.
+- Keep the configured save interval between failed attempts and avoid overlapping telemetry writers.
+- Reject incomplete mode change messages before opening a database transaction.
+
+### Installation
+
+- Re-run the existing `install.sh` command to update. The installer remains unchanged and may also run configuration and restart the API, MQTT broker and GPIO daemon.
+- No database schema change or frontend change is required for this fix.
+
 ## [1.1.0] - 2026-05-20
 
 ### Added

@@ -1,9 +1,12 @@
 import json
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import service as service_module
 from service import TemperatureService
+from database import Database
 
 
 class FakeGpio:
@@ -98,12 +101,10 @@ class FakeDb:
         self.beep_preferences = []
         self.records = []
 
-    def begin_transaction(self):
+    @contextmanager
+    def transaction(self):
         self.transactions_started += 1
-        return True
-
-    def try_commit_transaction(self):
-        pass
+        yield
 
     def write_max_references(self, value1, value2):
         self.max_refs.append((value1, value2))
@@ -396,6 +397,93 @@ def test_write_data_task_should_persist_current_snapshot(monkeypatch):
     ]
 
 
+def test_snapshot_recovers_after_failed_insert_without_partial_records(monkeypatch, tmp_path):
+    service, *_ = create_service(monkeypatch)
+    database = Database({"dbPath": str(tmp_path / "recovery.db")})
+    database.connect()
+    database._conn.execute(
+        "CREATE TABLE HistoryRaw (Id TEXT PRIMARY KEY, Ts INTEGER NOT NULL, "
+        "Name TEXT NOT NULL, Value NUMERIC NOT NULL)"
+    )
+    service._db = database
+    last_success = service._last_save_date
+    try:
+        service._sys_sens = {"temp": 38, "humidity": float("nan")}
+        service.write_data_task()
+
+        assert not database._conn.in_transaction
+        assert not service._write_task_running
+        assert service._last_save_date == last_success
+        assert database._conn.execute("SELECT COUNT(*) FROM HistoryRaw").fetchone()[0] == 0
+
+        service._sys_sens["humidity"] = 45
+        service.write_data_task()
+
+        assert database._conn.execute("SELECT COUNT(*) FROM HistoryRaw").fetchone()[0] == 9
+        assert not database._conn.in_transaction
+    finally:
+        database.close()
+
+
+def test_incomplete_mode_message_does_not_open_transaction_or_change_mode(monkeypatch):
+    service, _gpio, _sensors, _display, db, mqtt = create_service(monkeypatch)
+    message = SimpleNamespace(topic="modechanging", payload=b'{"Auto": false}')
+
+    service.on_message(None, None, message)
+
+    assert db.transactions_started == 0
+    assert service._auto is True
+    assert mqtt.published == []
+
+
+def test_failed_commit_does_not_advance_last_successful_save(monkeypatch):
+    service, _gpio, _sensors, _display, db, _mqtt = create_service(monkeypatch)
+    last_success = service._last_save_date
+
+    @contextmanager
+    def failing_commit():
+        yield
+        raise sqlite3.OperationalError("simulated commit failure")
+
+    db.transaction = failing_commit
+    service.write_data_task()
+
+    assert service._last_save_date == last_success
+    assert not service._write_task_running
+
+
+def test_failed_save_waits_before_retry_and_does_not_start_duplicate_writer(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: now[0])
+    service, _gpio, _sensors, _display, db, _mqtt = create_service(monkeypatch)
+
+    def failed_write(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    db.write_record = failed_write
+    service.write_data_task()
+    created_threads = []
+
+    def fake_thread_factory(target=None, name=None):
+        thread = FakeThread(target=target, name=name)
+        created_threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(service_module, "Thread", fake_thread_factory)
+    now[0] = 100.1
+    service.tick()
+    assert not any(t.name == "WriteTask" for t in created_threads)
+
+    now[0] = 115.0
+    service.tick()
+    assert sum(t.name == "WriteTask" for t in created_threads) == 1
+
+    # Even after another interval, an existing writer must finish first.
+    now[0] = 131.0
+    service.tick()
+    assert sum(t.name == "WriteTask" for t in created_threads) == 1
+
+
 def test_get_current_task_should_update_system_current(monkeypatch):
     service, _gpio, sensors, _display, _db, _mqtt = create_service(monkeypatch)
     sensors.system_current = 1.7
@@ -504,6 +592,7 @@ def test_tick_should_start_expected_threads_and_turn_screen_off_after_timeout(mo
     service._sound_alert_active = True
     service._silent_alert = False
     service._last_save_date = datetime.now() - timedelta(seconds=60)
+    service._last_save_attempt = service_module.time.monotonic() - 60
     service.update_screen = lambda: None
 
     service.tick()

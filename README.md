@@ -190,6 +190,12 @@ sudo bash -c "$(curl -sSL https://raw.githubusercontent.com/olivierpetitjean/the
 
 The script installs the software stack, prepares the Raspberry Pi environment and deploys the backend, frontend and Python service.
 
+### Updating an existing installation
+
+Re-run the same installation command to update. The installer fetches the latest sources from `main` and compares source hashes with the installed build stamps. It reuses cached frontend and API builds when their sources and build context match, and redeploys the Python service when its sources change.
+
+This remains a full installer: it checks system dependencies, runs the configuration wizard, and restarts pigpiod, Mosquitto, the API and the sensor service. Review the existing values in the wizard, including the SQLite database location. Publishing a GitHub release does not update the Pi automatically; the installation command applies the update.
+
 ## Storage Recommendation
 
 For a permanent installation, it is strongly recommended to store the SQLite database on an external storage device such as:

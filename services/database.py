@@ -1,7 +1,9 @@
 import sqlite3
 import uuid
 import time
+from contextlib import contextmanager
 from datetime import datetime
+from threading import RLock
 from utils import debug_print, Verbose
 
 
@@ -9,9 +11,10 @@ class Database:
     def __init__(self, settings):
         self._db_path = settings['dbPath']
         self._conn = None
+        self._transaction_lock = RLock()
 
     def connect(self):
-        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         debug_print(f"Database connected: {self._db_path}", Verbose.INFO)
 
@@ -22,21 +25,19 @@ class Database:
         debug_print(f"Conditions: {conditions}", Verbose.DEBUG)
         return conditions
 
-    def begin_transaction(self):
-        try:
-            self._conn.execute("begin")
-            return True
-        except Exception as ex:
-            debug_print(f"Unable to begin transaction: {ex}", Verbose.ERROR)
-            return False
-
-    def try_commit_transaction(self):
-        try:
-            self._conn.execute("commit")
-            debug_print("Transaction committed", Verbose.DEBUG)
-        except Exception as err:
-            debug_print(f"Commit failed: {err}", Verbose.ERROR)
-            self._conn.execute("rollback")
+    @contextmanager
+    def transaction(self):
+        # A connection is shared by telemetry, MQTT and GPIO callbacks. Keep the
+        # lock until the entire batch has either committed or rolled back.
+        with self._transaction_lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield
+                self._conn.commit()
+                debug_print("Transaction committed", Verbose.DEBUG)
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     def write_record(self, name, value):
         sql = "INSERT INTO HistoryRaw (Id, Ts, Name, Value) VALUES (?, ?, ?, ?)"
@@ -74,6 +75,7 @@ class Database:
         debug_print("Max references saved.", Verbose.INFO)
 
     def close(self):
-        if self._conn:
-            self._conn.close()
-            debug_print("Database closed.", Verbose.INFO)
+        with self._transaction_lock:
+            if self._conn:
+                self._conn.close()
+                debug_print("Database closed.", Verbose.INFO)

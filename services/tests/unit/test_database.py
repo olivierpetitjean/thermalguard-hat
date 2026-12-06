@@ -1,4 +1,7 @@
 import sqlite3
+from threading import Event, Thread
+
+import pytest
 
 import database as database_module
 from database import Database
@@ -96,12 +99,10 @@ def test_read_global_settings_should_return_first_row(tmp_path):
 def test_write_global_settings_should_update_manual_mode_values(tmp_path):
     database = create_database(tmp_path)
 
-    started = database.begin_transaction()
-    database.write_global_settings({"Auto": False, "Fan1Pwr": 35, "Fan2Pwr": 55})
-    database.try_commit_transaction()
+    with database.transaction():
+        database.write_global_settings({"Auto": False, "Fan1Pwr": 35, "Fan2Pwr": 55})
 
     row = database.read_global_settings()
-    assert started is True
     assert row["Auto"] == 0
     assert row["Fan1Pwr"] == 35
     assert row["Fan2Pwr"] == 55
@@ -111,9 +112,8 @@ def test_write_global_settings_should_update_manual_mode_values(tmp_path):
 def test_write_beep_preference_should_persist_boolean_as_integer(tmp_path):
     database = create_database(tmp_path)
 
-    database.begin_transaction()
-    database.write_beep_preference(False)
-    database.try_commit_transaction()
+    with database.transaction():
+        database.write_beep_preference(False)
 
     row = database.read_global_settings()
     assert row["Beep"] == 0
@@ -123,9 +123,8 @@ def test_write_beep_preference_should_persist_boolean_as_integer(tmp_path):
 def test_write_max_references_should_update_existing_row(tmp_path):
     database = create_database(tmp_path)
 
-    database.begin_transaction()
-    database.write_max_references(2500, 2600)
-    database.try_commit_transaction()
+    with database.transaction():
+        database.write_max_references(2500, 2600)
 
     row = database._conn.execute("SELECT Value1, Value2 FROM MaxReferences").fetchone()
     assert row["Value1"] == 2500
@@ -137,9 +136,8 @@ def test_write_record_should_insert_history_sample(tmp_path, monkeypatch):
     database = create_database(tmp_path)
     monkeypatch.setattr(database_module.time, "time", lambda: 1234567890)
 
-    database.begin_transaction()
-    database.write_record("Sensor1", 42.5)
-    database.try_commit_transaction()
+    with database.transaction():
+        database.write_record("Sensor1", 42.5)
 
     row = database._conn.execute("SELECT Ts, Name, Value FROM HistoryRaw").fetchone()
     assert row["Ts"] == 1234567890
@@ -148,15 +146,95 @@ def test_write_record_should_insert_history_sample(tmp_path, monkeypatch):
     database.close()
 
 
-def test_begin_transaction_should_return_false_when_begin_fails(tmp_path, monkeypatch):
+def test_failed_insert_rolls_back_whole_batch_and_next_batch_succeeds(tmp_path):
     database = create_database(tmp_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        with database.transaction():
+            database.write_record("Sensor1", 25)
+            database.write_record("Humidity", float("nan"))
 
-    class FailingConnection:
-        def execute(self, _sql):
-            raise sqlite3.OperationalError("cannot begin")
+    assert not database._conn.in_transaction
+    assert database._conn.execute("SELECT COUNT(*) FROM HistoryRaw").fetchone()[0] == 0
+    with database.transaction():
+        database.write_record("Sensor1", 26)
+    assert database._conn.execute("SELECT Value FROM HistoryRaw").fetchone()[0] == 26
+    database.close()
 
-    database._conn = FailingConnection()
 
-    result = database.begin_transaction()
+def test_external_writer_lock_does_not_poison_next_transaction(tmp_path):
+    database = create_database(tmp_path)
+    database._conn.execute("PRAGMA busy_timeout = 25")
+    other = sqlite3.connect(database._db_path)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with database.transaction():
+                database.write_record("Sensor1", 25)
+        assert not database._conn.in_transaction
+        other.rollback()
+        with database.transaction():
+            database.write_record("Sensor1", 26)
+        assert database._conn.execute("SELECT COUNT(*) FROM HistoryRaw").fetchone()[0] == 1
+    finally:
+        other.close()
+        database.close()
 
-    assert result is False
+
+def test_commit_failure_is_propagated_and_rolled_back(tmp_path):
+    database = create_database(tmp_path)
+    connection = database._conn
+
+    class FailFirstCommit:
+        failed = False
+
+        def __getattr__(self, name):
+            return getattr(connection, name)
+
+        def commit(self):
+            if not self.failed:
+                self.failed = True
+                raise sqlite3.OperationalError("simulated commit failure")
+            connection.commit()
+
+    database._conn = FailFirstCommit()
+    with pytest.raises(sqlite3.OperationalError, match="commit failure"):
+        with database.transaction():
+            database.write_record("Sensor1", 25)
+    assert not connection.in_transaction
+    assert connection.execute("SELECT COUNT(*) FROM HistoryRaw").fetchone()[0] == 0
+    with database.transaction():
+        database.write_record("Sensor1", 26)
+    assert connection.execute("SELECT COUNT(*) FROM HistoryRaw").fetchone()[0] == 1
+    database.close()
+
+
+def test_shared_connection_serializes_complete_transactions(tmp_path):
+    database = create_database(tmp_path)
+    attempting = Event()
+    entered = Event()
+    errors = []
+
+    def competing_writer():
+        attempting.set()
+        try:
+            with database.transaction():
+                entered.set()
+                database.write_record("Sensor2", 20)
+        except Exception as ex:
+            errors.append(ex)
+
+    thread = Thread(target=competing_writer)
+    try:
+        with database.transaction():
+            database.write_record("Sensor1", 25)
+            thread.start()
+            assert attempting.wait(2)
+            assert not entered.wait(0.05)
+        thread.join(2)
+        assert not thread.is_alive()
+        assert entered.is_set()
+        assert not errors
+        assert database._conn.execute("SELECT COUNT(*) FROM HistoryRaw").fetchone()[0] == 2
+    finally:
+        thread.join(2)
+        database.close()
